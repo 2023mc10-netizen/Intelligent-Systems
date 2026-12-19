@@ -185,7 +185,7 @@ class DStarLitePlanner:
             return self.manual_h_val
         elif self.h_mode == "Auto (Euclidean)":
             return math.hypot(a[0] - b[0], a[1] - b[1])
-        else:  # Manhattan
+        else:
             return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
     def get_g(self, u):
@@ -437,7 +437,7 @@ class AStarPlanner:
             return manual_val
         elif mode == "Auto (Euclidean)":
             return math.hypot(a[0] - b[0], a[1] - b[1])
-        else:  # Manhattan
+        else:
             return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
     def plan(self, current_start=None, current_goal=None, h_mode="Auto (Manhattan)", manual_h_val=0.0):
@@ -589,7 +589,13 @@ class PathfindingGUI:
     def __init__(self, root, env, astar_planner, dstarlite_planner):
         self.root = root
         self.root.title("Pathfinding Visualizer (A* & D* Lite)")
-        self.root.geometry("1120x780")
+
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        init_w = min(1160, max(780, screen_w - 80))
+        init_h = min(780, max(560, screen_h - 80))
+        self.root.geometry(f"{init_w}x{init_h}")
+        self.root.minsize(680, 460)
 
         self.env = env
         self.astar = astar_planner
@@ -625,6 +631,7 @@ class PathfindingGUI:
         self.anim_gen = None
         self.is_animating = False
         self.anim_speed_ms = tk.IntVar(value=50)
+        self._last_canvas_size = (0, 0)
 
         self._build_ui()
         self.draw_grid()
@@ -633,10 +640,17 @@ class PathfindingGUI:
         main_pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_pane.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
 
+        # Left pane: scrollable grid canvas
         left_frame = ttk.Frame(main_pane)
         main_pane.add(left_frame, weight=3)
 
-        self.canvas = tk.Canvas(left_frame, bg="#FAFAFA", highlightthickness=1, highlightbackground="#CFD8DC", cursor="crosshair")
+        self.canvas = tk.Canvas(
+            left_frame,
+            bg="#FAFAFA",
+            highlightthickness=1,
+            highlightbackground="#CFD8DC",
+            cursor="crosshair"
+        )
         self.h_scroll = ttk.Scrollbar(left_frame, orient=tk.HORIZONTAL, command=self.canvas.xview)
         self.v_scroll = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self.canvas.yview)
 
@@ -650,16 +664,34 @@ class PathfindingGUI:
         self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_mouse_release)
 
-        self.canvas.bind("<MouseWheel>", self.on_mouse_wheel)
+        self.canvas.bind("<MouseWheel>", self.on_canvas_wheel)
         self.canvas.bind("<Control-MouseWheel>", self.on_ctrl_mouse_wheel)
-        self.canvas.bind("<Button-4>", self.on_mouse_wheel)
-        self.canvas.bind("<Button-5>", self.on_mouse_wheel)
+        self.canvas.bind("<Button-4>", self.on_canvas_wheel)
+        self.canvas.bind("<Button-5>", self.on_canvas_wheel)
         self.canvas.bind("<Control-Button-4>", lambda e: self.zoom(1.2))
         self.canvas.bind("<Control-Button-5>", lambda e: self.zoom(1 / 1.2))
-        self.canvas.bind("<Configure>", lambda e: self.draw_grid())
+        self.canvas.bind("<Configure>", self.on_canvas_configure)
 
-        control_frame = ttk.Frame(main_pane, padding=10, width=340)
-        main_pane.add(control_frame, weight=1)
+        # Right pane: scrollable control panel
+        right_outer = ttk.Frame(main_pane, width=360)
+        main_pane.add(right_outer, weight=1)
+
+        self.panel_canvas = tk.Canvas(right_outer, highlightthickness=0)
+        self.panel_scroll = ttk.Scrollbar(right_outer, orient=tk.VERTICAL, command=self.panel_canvas.yview)
+        self.panel_canvas.configure(yscrollcommand=self.panel_scroll.set)
+
+        self.panel_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.panel_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        control_frame = ttk.Frame(self.panel_canvas, padding=10)
+        self.panel_window = self.panel_canvas.create_window((0, 0), window=control_frame, anchor="nw")
+
+        control_frame.bind("<Configure>", self._on_panel_frame_configure)
+        self.panel_canvas.bind("<Configure>", self._on_panel_canvas_configure)
+
+        self.panel_canvas.bind("<Enter>", lambda e: self._bind_panel_wheel(True))
+        self.panel_canvas.bind("<Leave>", lambda e: self._bind_panel_wheel(False))
+        control_frame.bind("<Enter>", lambda e: self._bind_panel_wheel(True))
 
         ttk.Label(control_frame, text="Control Panel", font=("Helvetica", 13, "bold")).pack(pady=2)
 
@@ -676,16 +708,16 @@ class PathfindingGUI:
 
         zoom_btn_frame = ttk.Frame(control_frame)
         zoom_btn_frame.pack(fill=tk.X, pady=2)
-        ttk.Button(zoom_btn_frame, text="🔍 Zoom In (+)", command=lambda: self.zoom(1.25)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-        ttk.Button(zoom_btn_frame, text="🔍 Zoom Out (-)", command=lambda: self.zoom(0.8)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        ttk.Button(zoom_btn_frame, text="Zoom In (+)", command=lambda: self.zoom(1.25)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        ttk.Button(zoom_btn_frame, text="Zoom Out (-)", command=lambda: self.zoom(0.8)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
 
         ttk.Separator(control_frame, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(control_frame, text="Click Placement Mode:", font=("Helvetica", 9, "bold")).pack(anchor=tk.W)
         click_frame = ttk.Frame(control_frame)
         click_frame.pack(fill=tk.X, pady=2)
         ttk.Radiobutton(click_frame, text="Obstacle", variable=self.click_mode_var, value="Obstacle").pack(side=tk.LEFT, padx=2)
-        ttk.Radiobutton(click_frame, text="Start 🟢", variable=self.click_mode_var, value="Start").pack(side=tk.LEFT, padx=2)
-        ttk.Radiobutton(click_frame, text="Goal 🔴", variable=self.click_mode_var, value="Goal").pack(side=tk.LEFT, padx=2)
+        ttk.Radiobutton(click_frame, text="Start", variable=self.click_mode_var, value="Start").pack(side=tk.LEFT, padx=2)
+        ttk.Radiobutton(click_frame, text="Goal", variable=self.click_mode_var, value="Goal").pack(side=tk.LEFT, padx=2)
 
         ttk.Separator(control_frame, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(control_frame, text="Algorithm:", font=("Helvetica", 9, "bold")).pack(anchor=tk.W)
@@ -699,11 +731,11 @@ class PathfindingGUI:
 
         anim_btn_frame = ttk.Frame(control_frame)
         anim_btn_frame.pack(fill=tk.X, pady=2)
-        self.btn_animate = ttk.Button(anim_btn_frame, text="▶ Play", command=self.start_animation)
+        self.btn_animate = ttk.Button(anim_btn_frame, text="Play", command=self.start_animation)
         self.btn_animate.pack(side=tk.LEFT, padx=2, expand=True, fill=tk.X)
-        self.btn_pause = ttk.Button(anim_btn_frame, text="⏸ Pause", command=self.pause_animation, state="disabled")
+        self.btn_pause = ttk.Button(anim_btn_frame, text="Pause", command=self.pause_animation, state="disabled")
         self.btn_pause.pack(side=tk.LEFT, padx=2, expand=True, fill=tk.X)
-        self.btn_step = ttk.Button(anim_btn_frame, text="⏭ Step", command=self.single_step_animation)
+        self.btn_step = ttk.Button(anim_btn_frame, text="Step", command=self.single_step_animation)
         self.btn_step.pack(side=tk.LEFT, padx=2, expand=True, fill=tk.X)
 
         speed_frame = ttk.Frame(control_frame)
@@ -716,7 +748,7 @@ class PathfindingGUI:
         queue_frame = ttk.Frame(control_frame)
         queue_frame.pack(fill=tk.BOTH, expand=True, pady=2)
 
-        self.queue_listbox = tk.Listbox(queue_frame, height=4, font=("Consolas", 8), bg="#F8F9FA")
+        self.queue_listbox = tk.Listbox(queue_frame, height=6, font=("Consolas", 8), bg="#F8F9FA")
         scrollbar = ttk.Scrollbar(queue_frame, orient="vertical", command=self.queue_listbox.yview)
         self.queue_listbox.config(yscrollcommand=scrollbar.set)
         self.queue_listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -759,6 +791,36 @@ class PathfindingGUI:
         self.lbl_path_len = ttk.Label(control_frame, text="Path Length: --", font=("Helvetica", 8))
         self.lbl_path_len.pack(anchor=tk.W)
 
+    def _on_panel_frame_configure(self, event):
+        self.panel_canvas.configure(scrollregion=self.panel_canvas.bbox("all"))
+
+    def _on_panel_canvas_configure(self, event):
+        self.panel_canvas.itemconfig(self.panel_window, width=event.width)
+
+    def _bind_panel_wheel(self, enable):
+        if enable:
+            self.root.bind_all("<MouseWheel>", self._on_panel_wheel)
+            self.root.bind_all("<Button-4>", self._on_panel_wheel)
+            self.root.bind_all("<Button-5>", self._on_panel_wheel)
+        else:
+            self.root.unbind_all("<MouseWheel>")
+            self.root.unbind_all("<Button-4>")
+            self.root.unbind_all("<Button-5>")
+
+    def _on_panel_wheel(self, event):
+        if event.num == 4:
+            self.panel_canvas.yview_scroll(-2, "units")
+        elif event.num == 5:
+            self.panel_canvas.yview_scroll(2, "units")
+        elif hasattr(event, "delta") and event.delta:
+            self.panel_canvas.yview_scroll(int(-1 * (event.delta / 120)) * 2, "units")
+
+    def on_canvas_configure(self, event):
+        size = (event.width, event.height)
+        if size != self._last_canvas_size:
+            self._last_canvas_size = size
+            self.draw_grid()
+
     def zoom(self, factor):
         new_size = int(self.cell_size * factor)
         new_size = max(6, min(140, new_size))
@@ -772,13 +834,14 @@ class PathfindingGUI:
         elif event.delta < 0:
             self.zoom(1 / 1.2)
 
-    def on_mouse_wheel(self, event):
+    def on_canvas_wheel(self, event):
         if event.num == 4:
-            self.canvas.yview_scroll(-1, "units")
+            self.canvas.yview_scroll(-2, "units")
         elif event.num == 5:
-            self.canvas.yview_scroll(1, "units")
+            self.canvas.yview_scroll(2, "units")
         elif hasattr(event, 'delta') and event.delta:
-            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)) * 2, "units")
+        return "break"
 
     def apply_grid_size(self):
         try:
@@ -1145,13 +1208,13 @@ class PathfindingGUI:
 
                 if algo == "A*":
                     if node in self.explored_cells and node != self.env.start and node != self.env.goal:
-                        bg_color = "#FFF59D"  # Light Yellow for 1st exploration
-                else:  # D* Lite
+                        bg_color = "#FFF59D"
+                else:
                     exp_c = self.dstar.expansion_count.get(node, 0)
                     if exp_c == 1:
-                        bg_color = "#FFF59D"  # Light Yellow for 1st processing
+                        bg_color = "#FFF59D"
                     elif exp_c >= 2:
-                        bg_color = "#FFB74D"  # Orange for 2nd+ processing (re-expansion)
+                        bg_color = "#FFB74D"
 
                 if node in self.open_set_cells:
                     bg_color = "#E0F7FA"
@@ -1172,9 +1235,9 @@ class PathfindingGUI:
 
                 if self.cell_size >= 28:
                     if node == self.current_agent_pos:
-                        self.canvas.create_text(cx, cy - 6 if allow_cost_text else cy, text="🟢 S", fill="#1B5E20", font=("Helvetica", max(8, self.cell_size // 4), "bold"))
+                        self.canvas.create_text(cx, cy - 6 if allow_cost_text else cy, text="S", fill="#1B5E20", font=("Helvetica", max(8, self.cell_size // 4), "bold"))
                     elif node == self.env.goal:
-                        self.canvas.create_text(cx, cy - 6 if allow_cost_text else cy, text="🔴 G", fill="#B71C1C", font=("Helvetica", max(8, self.cell_size // 4), "bold"))
+                        self.canvas.create_text(cx, cy - 6 if allow_cost_text else cy, text="G", fill="#B71C1C", font=("Helvetica", max(8, self.cell_size // 4), "bold"))
                     else:
                         self.canvas.create_text(x1_c + 10, y1_c + 7, text=f"{r},{c}", fill="#78909C", font=("Helvetica", max(5, self.cell_size // 8), "bold"))
 
