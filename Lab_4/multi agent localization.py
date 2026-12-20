@@ -9,13 +9,14 @@ unknown order -> the data-association ambiguity  omega_t in {x, y}:
 
 Joint HMM over (X_A, X_B)  (42 x 42 states):
     sensor : P(e1,e2 | xA,xB) = 1/2 [ P(e1|xA)P(e2|xB) + P(e1|xB)P(e2|xA) ]
-             (omega marginalised with a uniform prior; no duplicate data)
-    motion : robots independent, T_joint = T (x) T
-             -> belief update is just  B' = T^T B T   (cheap, exact)
-Inference : exact HMM filtering  OR  particle filter (default 3000 samples)  OR  Both
-Smoothing : off / fixed-lag (T < t, keep a window) / full fixed-interval
-Output    : ground-truth paths vs calculated paths (2 + 2 = 4 paths), belief
-            heat-map, Manhattan error over time, path accuracy, hypothesis accuracy.
+    motion : robots independent, T_joint = T (x) T  ->  B' = T^T B T
+Inference : exact HMM filtering  OR  particle filter  OR  Both
+Smoothing : off / fixed-lag / full fixed-interval
+Timeline  : scenarios use equal start->goal path length, and the backend
+            resamples the noisy motion until both robots arrive at the same
+            step, so no robot is ever 'parked' while the filter diffuses it.
+Report    : filtered / smoothed shown side by side, plus truth-mass (posterior
+            probability of the true unordered pair) to expose smoothing gain.
 """
 from collections import deque
 import tkinter as tk
@@ -39,7 +40,7 @@ MAP = [
 ]
 H, W = 4, 16
 FREE = [(r, c) for r in range(H) for c in range(W) if MAP[r][c] == "."]
-N = len(FREE)                                   # 42 free cells
+N = len(FREE)
 IDX = {p: i for i, p in enumerate(FREE)}
 RC = np.array(FREE)
 DIRS = [(-1, 0), (0, 1), (1, 0), (0, -1)]       # N, E, S, W
@@ -50,12 +51,11 @@ def is_free(r, c):
     return 0 <= r < H and 0 <= c < W and MAP[r][c] == "."
 
 
-# what a perfect sensor would report in every free cell: 1 = obstacle / wall
 PERC = np.array([[0 if is_free(r + dr, c + dc) else 1 for dr, dc in DIRS]
                  for r, c in FREE])
 NEI = [[IDX[(r + dr, c + dc)] for dr, dc in DIRS if is_free(r + dr, c + dc)]
        for r, c in FREE]
-MAN = np.abs(RC[:, None, :] - RC[None, :, :]).sum(2)     # Manhattan distance
+MAN = np.abs(RC[:, None, :] - RC[None, :, :]).sum(2)
 
 
 def _all_pairs():
@@ -72,16 +72,13 @@ def _all_pairs():
     return D
 
 
-D = _all_pairs()                                # graph (walking) distance
+D = _all_pairs()
 
 
 # --------------------------------------------------------------------------
 # 2. Models
 # --------------------------------------------------------------------------
 def build_T(stay=0.15):
-    """Filter's motion model.  The system knows neither start nor goal, so it
-    cannot know the commanded direction: robot moves to a free neighbour
-    uniformly, with a small 'stay' mass (robots parked at their goal)."""
     T = np.zeros((N, N))
     for i in range(N):
         n = len(NEI[i])
@@ -95,13 +92,11 @@ def build_T(stay=0.15):
 
 
 def lik(e, eps):
-    """P(e | x = every cell): 4 independent bits, each flipped w.p. eps."""
     d = (PERC != np.asarray(e)[None, :]).sum(1)
     return (1 - eps) ** (4 - d) * eps ** d
 
 
 def make_L(E1, E2, eps_s):
-    """L_t[a,b] = P(e1,e2 | xA=a, xB=b) with omega marginalised."""
     Ls = []
     for e1, e2 in zip(E1, E2):
         l1, l2 = lik(e1, eps_s), lik(e2, eps_s)
@@ -137,6 +132,8 @@ def make_scenario(case, rng, min_len=8):
             continue
         if D[sA, gA] < min_len or D[sB, gB] < min_len:
             continue
+        if D[sA, gA] != D[sB, gB]:              # equal travel time
+            continue
         pa, pb = plan_path(sA, gA, rng), plan_path(sB, gB, rng)
         shared = len(set(pa) & set(pb))
         sc = dict(sA=sA, gA=gA, sB=sB, gB=gB)
@@ -151,8 +148,6 @@ def make_scenario(case, rng, min_len=8):
 
 
 def move(cur, goal, eps_m, rng):
-    """Intended step along a shortest path w.p. 1-eps_m, otherwise one of the
-    other FREE neighbours with equal probability (obstacles never entered)."""
     if cur == goal:
         return cur
     best = [v for v in NEI[cur] if D[v, goal] == D[cur, goal] - 1]
@@ -163,19 +158,22 @@ def move(cur, goal, eps_m, rng):
     return j
 
 
-def simulate(sc, eps_s, eps_m, rng, tmax=150):
-    a, b = sc["sA"], sc["sB"]
-    PA, PB = [a], [b]
-    extra = 0
-    while len(PA) < tmax:
-        if a == sc["gA"] and b == sc["gB"]:
-            extra += 1
-            if extra > 3:
+def simulate(sc, eps_s, eps_m, rng, tmax=150, max_tries=1000):
+    """Resample the noisy motion until both robots reach their goals at the
+    same step; the timeline ends at that step (nobody is ever parked).
+    If max_tries is exhausted, the last run (ended at first arrival) is used."""
+    for _ in range(max_tries):
+        a, b = sc["sA"], sc["sB"]
+        PA, PB = [a], [b]
+        while len(PA) < tmax:
+            a = move(a, sc["gA"], eps_m, rng)
+            b = move(b, sc["gB"], eps_m, rng)
+            PA.append(a)
+            PB.append(b)
+            if a == sc["gA"] or b == sc["gB"]:
                 break
-        a = move(a, sc["gA"], eps_m, rng)
-        b = move(b, sc["gB"], eps_m, rng)
-        PA.append(a)
-        PB.append(b)
+        if PA[-1] == sc["gA"] and PB[-1] == sc["gB"]:
+            break
     E1, E2, W = [], [], []
     for pa, pb in zip(PA, PB):
         ea = PERC[pa] ^ (rng.random(4) < eps_s).astype(int)
@@ -195,15 +193,14 @@ def hmm_filter(Ls, T):
     out = []
     for t, L in enumerate(Ls):
         if t > 0:
-            B = T.T @ B @ T                        # predict (independent robots)
-        B = B * L                                  # update
+            B = T.T @ B @ T
+        B = B * L
         B = B / B.sum()
         out.append(B)
     return out
 
 
 def particle_filter(Ls, T, npart, seed):
-    # Isolated RNG stream to prevent npart from scrambling the noise sequence
     rng = np.random.default_rng(seed)
     cum = np.cumsum(T, axis=1)
     a = rng.integers(0, N, npart)
@@ -222,7 +219,7 @@ def particle_filter(Ls, T, npart, seed):
         hist = np.zeros((N, N))
         np.add.at(hist, (a, b), w)
         out.append(hist)
-        idx = rng.choice(npart, npart, p=w)      # resample
+        idx = rng.choice(npart, npart, p=w)
         a, b = a[idx], b[idx]
     return out
 
@@ -253,7 +250,6 @@ def smooth(alphas, Ls, T, lag):
 
 
 def map_pair(M):
-    """MAP *unordered* pair of cells (robots are indistinguishable)."""
     S = M + M.T
     np.fill_diagonal(S, np.diag(M))
     i = int(np.argmax(np.triu(S)))
@@ -261,7 +257,6 @@ def map_pair(M):
 
 
 def estimate_tracks(beliefs):
-    """MAP pair per step, labelled by temporal continuity (nearest track)."""
     tr = []
     for t, M in enumerate(beliefs):
         a, b = map_pair(M)
@@ -274,8 +269,6 @@ def estimate_tracks(beliefs):
 
 
 def align(tracks, PA, PB):
-    """Labels are unidentifiable -> pick the global permutation that best
-    matches ground truth (used for scoring/plotting only)."""
     c_id = sum(MAN[a, ta] + MAN[b, tb] for (a, b), ta, tb in zip(tracks, PA, PB))
     c_sw = sum(MAN[b, ta] + MAN[a, tb] for (a, b), ta, tb in zip(tracks, PA, PB))
     return [(b, a) for a, b in tracks] if c_sw < c_id else tracks
@@ -284,20 +277,30 @@ def align(tracks, PA, PB):
 def score(tracks, PA, PB, Ls_e, W):
     eA = np.array([MAN[a, t] for (a, _), t in zip(tracks, PA)])
     eB = np.array([MAN[b, t] for (_, b), t in zip(tracks, PB)])
-    
+
     path_acc_A = (eA == 0).astype(float)
     path_acc_B = (eB == 0).astype(float)
-    
+
     hyp_correct = []
     for (a, b), (l1, l2), w in zip(tracks, Ls_e, W):
         w_est = 0 if l1[a] * l2[b] >= l1[b] * l2[a] else 1
         hyp_correct.append(1.0 if w_est == w else 0.0)
     hyp_correct = np.array(hyp_correct)
-    
+
     hit = np.mean((eA == 0) & (eB == 0))
     omega_acc_mean = np.mean(hyp_correct)
-    
+
     return eA, eB, path_acc_A, path_acc_B, hyp_correct, hit, omega_acc_mean
+
+
+def truth_mass(bels, PA, PB):
+    """Mean posterior probability assigned to the TRUE unordered pair.
+    Uniform baseline is about 2/N^2.  Sensitive to belief changes that do not
+    move the argmax, so it exposes the filtered -> smoothed gain."""
+    m = []
+    for M, a, b in zip(bels, PA, PB):
+        m.append(M[a, a] if a == b else M[a, b] + M[b, a])
+    return float(np.mean(m))
 
 
 # --------------------------------------------------------------------------
@@ -307,7 +310,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Lab 4 - Tracking multiple agents (HMM / particle filter)")
-        root.geometry("1400x850")
+        root.geometry("1500x900")
         self.res = None
         self.custom = {}
         self.T = build_T()
@@ -334,7 +337,6 @@ class App:
         self.seed = tk.IntVar(value=1)
         seed_spin = ttk.Spinbox(row, from_=0, to=99999, textvariable=self.seed, width=6)
         seed_spin.pack(side=tk.LEFT, padx=4)
-        # Bind typing enter or clicking spinbox arrows to instantly execute run()
         seed_spin.bind("<Return>", lambda e: self.run())
         seed_spin.bind("<<Increment>>", lambda e: self.root.after(10, self.run))
         seed_spin.bind("<<Decrement>>", lambda e: self.root.after(10, self.run))
@@ -358,7 +360,7 @@ class App:
         ttk.Radiobutton(f, text="Exact HMM filtering", variable=self.method, value="hmm").pack(anchor="w")
         ttk.Radiobutton(f, text="Particle filter", variable=self.method, value="pf").pack(anchor="w")
         ttk.Radiobutton(f, text="Both (Compare HMM vs PF)", variable=self.method, value="both").pack(anchor="w")
-        
+
         row = ttk.Frame(f); row.pack(anchor="w", pady=2)
         ttk.Label(row, text="particles").pack(side=tk.LEFT)
         self.npart = tk.IntVar(value=3000)
@@ -380,43 +382,29 @@ class App:
         ttk.Button(f, text="RUN", command=self.run).pack(fill=tk.X, pady=6)
 
     def _build_plots(self):
-        right_container = ttk.Frame(self.root)
-        right_container.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        right = ttk.Frame(self.root)
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
-        canvas = tk.Canvas(right_container, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(right_container, orient="vertical", command=canvas.yview)
-        scrollable_frame = ttk.Frame(canvas)
+        # bottom widgets first so the figure can't squeeze them out
+        self.report = tk.Text(right, height=9, font=("Courier", 9), wrap="word")
+        self.report.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(2, 4))
 
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-
-        def _on_mousewheel(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        canvas.bind_all("<MouseWheel>", _on_mousewheel)
-
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.fig = Figure(figsize=(10.5, 9.5), dpi=90)
-        (self.ax_gt, self.ax_est), (self.ax_bel, self.ax_err), (self.ax_pacc, self.ax_hacc) = self.fig.subplots(
-            3, 2, gridspec_kw={"height_ratios": [1, 1, 1]}
-        )
-        self.fig.subplots_adjust(left=0.05, right=0.97, top=0.96, bottom=0.04, hspace=0.45, wspace=0.15)
-        
-        self.canvas = FigureCanvasTkAgg(self.fig, master=scrollable_frame)
-        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        self.canvas.mpl_connect("button_press_event", self.on_click)
-        
-        self.tscale = tk.Scale(scrollable_frame, from_=0, to=1, orient=tk.HORIZONTAL, label="time step t (belief panel)",
+        self.tscale = tk.Scale(right, from_=0, to=1, orient=tk.HORIZONTAL,
+                               label="time step t (belief panel)",
                                command=lambda v: self.redraw())
-        self.tscale.pack(fill=tk.X, padx=10, pady=2)
-        
-        self.report = tk.Text(scrollable_frame, height=11, font=("Courier", 9), wrap="word")
-        self.report.pack(fill=tk.X, padx=10, pady=5)
+        self.tscale.pack(side=tk.BOTTOM, fill=tk.X, padx=6)
+
+        # left column = maps, right column = metric plots
+        self.fig = Figure(figsize=(11, 6.2), dpi=90)
+        ((self.ax_gt, self.ax_err),
+         (self.ax_est, self.ax_pacc),
+         (self.ax_bel, self.ax_hacc)) = self.fig.subplots(3, 2)
+        self.fig.subplots_adjust(left=0.04, right=0.98, top=0.95,
+                                 bottom=0.07, hspace=0.55, wspace=0.12)
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=right)
+        self.canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.canvas.mpl_connect("button_press_event", self.on_click)
 
     # ---- actions ---------------------------------------------------------
     def rand_run(self):
@@ -449,18 +437,17 @@ class App:
                 return
         else:
             sc = make_scenario(case, np.random.default_rng(seed))
-            
+
         es, em = self.eps_s.get(), self.eps_m.get()
         PA, PB, E1, E2, Wt = simulate(sc, es, em, np.random.default_rng(seed + 1000))
         Ls = make_L(E1, E2, es)
         self.res_E = (E1, E2)
-        
+
         sm = self.smode.current()
         lag_val = None if sm == 2 else int(self.lag.get())
         Le = [(lik(a, es), lik(b, es)) for a, b in zip(E1, E2)]
         method_choice = self.method.get()
 
-        # Run HMM if needed
         alphas_hmm = sbel_hmm = trF_hmm = trS_hmm = scoreF_hmm = scoreS_hmm = None
         if method_choice in ["hmm", "both"]:
             alphas_hmm = hmm_filter(Ls, self.T)
@@ -470,7 +457,6 @@ class App:
             scoreF_hmm = score(trF_hmm, PA, PB, Le, Wt)
             scoreS_hmm = score(trS_hmm, PA, PB, Le, Wt)
 
-        # Run Particle Filter if needed (with isolated seed to lock noise stream)
         alphas_pf = sbel_pf = trF_pf = trS_pf = scoreF_pf = scoreS_pf = None
         if method_choice in ["pf", "both"]:
             alphas_pf = particle_filter(Ls, self.T, int(self.npart.get()), seed=seed + 2000)
@@ -480,13 +466,12 @@ class App:
             scoreF_pf = score(trF_pf, PA, PB, Le, Wt)
             scoreS_pf = score(trS_pf, PA, PB, Le, Wt)
 
-        # Active view selection
         if method_choice == "pf":
             alphas, sbel, trF, trS, scoreF, scoreS = alphas_pf, sbel_pf, trF_pf, trS_pf, scoreF_pf, scoreS_pf
         else:
             alphas, sbel, trF, trS, scoreF, scoreS = alphas_hmm, sbel_hmm, trF_hmm, trS_hmm, scoreF_hmm, scoreS_hmm
 
-        self.res = dict(sc=sc, PA=PA, PB=PB, Wt=Wt, 
+        self.res = dict(sc=sc, PA=PA, PB=PB, Wt=Wt,
                         alphas=alphas, sbel=sbel, trF=trF, trS=trS,
                         scoreF=scoreF, scoreS=scoreS,
                         alphas_hmm=alphas_hmm, sbel_hmm=sbel_hmm, scoreF_hmm=scoreF_hmm, scoreS_hmm=scoreS_hmm, trS_hmm=trS_hmm,
@@ -527,7 +512,7 @@ class App:
                     self.mark(self.ax_gt, self.custom[k], col, off, sym, 12)
             self.canvas.draw_idle()
             return
-            
+
         R = self.res
         sc, PA, PB = R["sc"], R["PA"], R["PB"]
         smoothed = self.view.get() == "smoothed"
@@ -543,14 +528,14 @@ class App:
         for k, col, off in [("A", COL_A, -.12), ("B", COL_B, .12)]:
             self.mark(self.ax_gt, sc["s" + k], col, off, "o", 11)
             self.mark(self.ax_gt, sc["g" + k], col, off, "*", 15)
-            
+
         # (2) Calculated paths
         self.base(self.ax_est, f"Calculated paths ({method_choice.upper()} - {('smoothed' if smoothed else 'filtered')})")
         self.draw_path(self.ax_est, [a for a, _ in tracks], COL_A, -.12, "--", "s")
         self.draw_path(self.ax_est, [b for _, b in tracks], COL_B, .12, "--", "s")
         self.draw_path(self.ax_est, PA, "#999999", 0, ":", "")
         self.draw_path(self.ax_est, PB, "#999999", 0, ":", "")
-        
+
         # (3) Belief at time t
         M = bels[t]
         occ = np.full((H, W), np.nan)
@@ -570,10 +555,11 @@ class App:
             r, c = FREE[e]
             self.ax_bel.plot(c, r, "s", mfc="none", mec=col, ms=22, mew=2)
         e1d = f"e1={''.join(map(str, self._e(t)[0]))}  e2={''.join(map(str, self._e(t)[1]))}"
-        self.ax_bel.set_title(f"Belief occupancy at t={t}; letters = truth, squares = estimate;  {e1d}", fontsize=7.5)
-        
+        self.ax_bel.set_title(f"Belief at t={t} (letters=truth, squares=estimate)  {e1d}", fontsize=7.5)
+
         ts = np.arange(len(PA))
         window = 5
+        smooth_ma = lambda x: np.convolve(x, np.ones(window) / window, mode="same")
 
         # (4) Manhattan errors vs time
         if method_choice == "both":
@@ -593,33 +579,33 @@ class App:
         self.ax_err.set_xlabel("t", fontsize=7.5); self.ax_err.tick_params(labelsize=6.5)
         self.ax_err.legend(fontsize=5.5, ncol=2, loc="upper right"); self.ax_err.grid(alpha=.3)
 
-        # (5) Path Accuracy graph
+        # (5) Path accuracy
         if method_choice == "both":
             s_hmm = R["scoreS_hmm" if smoothed else "scoreF_hmm"]
             s_pf = R["scoreS_pf" if smoothed else "scoreF_pf"]
-            self.ax_pacc.plot(ts, np.convolve(s_hmm[2], np.ones(window)/window, mode='same'), "-", color=COL_A, label="A HMM", lw=1.5)
-            self.ax_pacc.plot(ts, np.convolve(s_pf[2], np.ones(window)/window, mode='same'), ":", color=COL_A, label="A PF", lw=1.8)
+            self.ax_pacc.plot(ts, smooth_ma(s_hmm[2]), "-", color=COL_A, label="A HMM", lw=1.5)
+            self.ax_pacc.plot(ts, smooth_ma(s_pf[2]), ":", color=COL_A, label="A PF", lw=1.8)
         else:
             sc_ = R["scoreS" if smoothed else "scoreF"]
             nm = "smoothed" if smoothed else "filtered"
-            self.ax_pacc.plot(ts, np.convolve(sc_[2], np.ones(window)/window, mode='same'), "-", color=COL_A, label=f"A {nm}", lw=1.5)
-            self.ax_pacc.plot(ts, np.convolve(sc_[3], np.ones(window)/window, mode='same'), "-", color=COL_B, label=f"B {nm}", lw=1.5)
+            self.ax_pacc.plot(ts, smooth_ma(sc_[2]), "-", color=COL_A, label=f"A {nm}", lw=1.5)
+            self.ax_pacc.plot(ts, smooth_ma(sc_[3]), "-", color=COL_B, label=f"B {nm}", lw=1.5)
         self.ax_pacc.axvline(t, color="k", lw=.8, alpha=.5)
         self.ax_pacc.set_title("Path Accuracy (Exact Match Rate)", fontsize=8.5)
         self.ax_pacc.set_ylim(-0.05, 1.05)
         self.ax_pacc.set_xlabel("t", fontsize=7.5); self.ax_pacc.tick_params(labelsize=6.5)
         self.ax_pacc.legend(fontsize=5.5, ncol=2, loc="lower right"); self.ax_pacc.grid(alpha=.3)
 
-        # (6) Hypothesis Accuracy graph
+        # (6) Hypothesis accuracy
         if method_choice == "both":
             s_hmm = R["scoreS_hmm" if smoothed else "scoreF_hmm"]
             s_pf = R["scoreS_pf" if smoothed else "scoreF_pf"]
-            self.ax_hacc.plot(ts, np.convolve(s_hmm[4], np.ones(window)/window, mode='same'), "-", color="#2ca02c", label="Ω HMM", lw=1.5)
-            self.ax_hacc.plot(ts, np.convolve(s_pf[4], np.ones(window)/window, mode='same'), ":", color="#ff7f0e", label="Ω PF", lw=1.8)
+            self.ax_hacc.plot(ts, smooth_ma(s_hmm[4]), "-", color="#2ca02c", label="Ω HMM", lw=1.5)
+            self.ax_hacc.plot(ts, smooth_ma(s_pf[4]), ":", color="#ff7f0e", label="Ω PF", lw=1.8)
         else:
             sc_ = R["scoreS" if smoothed else "scoreF"]
             nm = "smoothed" if smoothed else "filtered"
-            self.ax_hacc.plot(ts, np.convolve(sc_[4], np.ones(window)/window, mode='same'), "-", color="#2ca02c", label=f"Ω {nm}", lw=1.5)
+            self.ax_hacc.plot(ts, smooth_ma(sc_[4]), "-", color="#2ca02c", label=f"Ω {nm}", lw=1.5)
         self.ax_hacc.axvline(t, color="k", lw=.8, alpha=.5)
         self.ax_hacc.set_title("Hypothesis Accuracy (Data Association Ω)", fontsize=8.5)
         self.ax_hacc.set_ylim(-0.05, 1.05)
@@ -641,49 +627,43 @@ class App:
         sc, PA, PB = R["sc"], R["PA"], R["PB"]
         cell = lambda i: f"({FREE[i][0]},{FREE[i][1]})"
         close = int(np.sum(MAN[PA, PB] <= 1))
-        
+
         sm = R["sm"]
         smn = ["off", "fixed-lag", "full"][sm]
         method_choice = R["method_choice"]
 
+        me = lambda s: (s[0].mean() + s[1].mean()) / 2.0      # mean Manhattan error
+        base = 2.0 / (N * N)                                   # uniform truth-mass baseline
+
         if method_choice == "both":
-            fA_h, fB_h, pA_h, pB_h, h_h, fh_h, fo_h = R["scoreF_hmm"]
-            sA_h, sB_h, _, _, _, sh_h, so_h = R["scoreS_hmm"]
-            fA_p, fB_p, pA_p, pB_p, h_p, fh_p, fo_p = R["scoreF_pf"]
-            sA_p, sB_p, _, _, _, sh_p, so_p = R["scoreS_pf"]
-
-            err_hmm = (sA_h.mean() + sB_h.mean()) / 2.0 if sm != 0 else (fA_h.mean() + fB_h.mean()) / 2.0
-            err_pf = (sA_p.mean() + sB_p.mean()) / 2.0 if sm != 0 else (fA_p.mean() + fB_p.mean()) / 2.0
-            
-            p_hmm = (sh_h if sm != 0 else fh_h) * 100
-            p_pf = (sh_p if sm != 0 else fh_p) * 100
-            
-            omega_hmm = (so_h if sm != 0 else fo_h) * 100
-            omega_pf = (so_p if sm != 0 else fo_p) * 100
-
+            hF, hS = R["scoreF_hmm"], R["scoreS_hmm"]
+            pF, pS = R["scoreF_pf"], R["scoreS_pf"]
+            mh_f, mh_s = truth_mass(R["alphas_hmm"], PA, PB), truth_mass(R["sbel_hmm"], PA, PB)
+            mp_f, mp_s = truth_mass(R["alphas_pf"], PA, PB), truth_mass(R["sbel_pf"], PA, PB)
             comparison_text = (
-                f"=== HMM vs PARTICLE FILTER COMPARISON ({smn.upper()}) ===\n"
-                f"• Mean Manhattan Error -> Exact HMM: {err_hmm:.2f} | Particle Filter: {err_pf:.2f}\n"
-                f"• Path Accuracy (Both) -> Exact HMM: {p_hmm:.1f}% | Particle Filter: {p_pf:.1f}%\n"
-                f"• Hypothesis (Ω) Acc   -> Exact HMM: {omega_hmm:.1f}% | Particle Filter: {omega_pf:.1f}%\n"
+                f"=== HMM vs PF  (filtered / smoothed-{smn}) ===\n"
+                f"• Mean Manhattan Error -> HMM: {me(hF):.2f} / {me(hS):.2f}"
+                f" | PF: {me(pF):.2f} / {me(pS):.2f}\n"
+                f"• Path Acc (Both)      -> HMM: {hF[5]*100:.1f}% / {hS[5]*100:.1f}%"
+                f" | PF: {pF[5]*100:.1f}% / {pS[5]*100:.1f}%\n"
+                f"• Hypothesis (Ω) Acc   -> HMM: {hF[6]*100:.1f}% / {hS[6]*100:.1f}%"
+                f" | PF: {pF[6]*100:.1f}% / {pS[6]*100:.1f}%\n"
+                f"• Truth mass           -> HMM: {mh_f:.4f} / {mh_s:.4f}"
+                f" | PF: {mp_f:.4f} / {mp_s:.4f}   (uniform baseline {base:.4f})\n"
             )
         else:
-            fA, fB, pA_F, pB_F, h_F, fh, fo = R["scoreF"]
-            sA, sB, pA_S, pB_S, h_S, sh, so = R["scoreS"]
-            mean_err_F = (fA.mean() + fB.mean()) / 2.0
-            mean_err_S = (sA.mean() + sB.mean()) / 2.0
-            
-            p_acc_val = (sh if sm != 0 else fh) * 100
-            h_acc_val = (so if sm != 0 else fo) * 100
-
+            F, S = R["scoreF"], R["scoreS"]
+            m_f, m_s = truth_mass(R["alphas"], PA, PB), truth_mass(R["sbel"], PA, PB)
             comparison_text = (
-                f"--- {method_choice.upper()} PERFORMANCE ({smn.upper()}) ---\n"
-                f"• Mean Error: Filtered={mean_err_F:.2f} | Smoothed={mean_err_S:.2f}\n"
-                f"• Path Accuracy (Both Exact): {p_acc_val:.1f}%\n"
-                f"• Hypothesis (Ω) Accuracy: {h_acc_val:.1f}%\n"
+                f"--- {method_choice.upper()}  (filtered / smoothed-{smn}) ---\n"
+                f"• Mean Manhattan Error: {me(F):.2f} / {me(S):.2f}\n"
+                f"• Path Accuracy (Both Exact): {F[5]*100:.1f}% / {S[5]*100:.1f}%\n"
+                f"• Hypothesis (Ω) Accuracy: {F[6]*100:.1f}% / {S[6]*100:.1f}%\n"
+                f"• Truth mass: {m_f:.4f} / {m_s:.4f}   (uniform baseline {base:.4f})\n"
             )
 
-        s = (f"{CASES[R['case']]} | seed {R['seed']} | steps T={len(PA)} | eps_s={R['es']:.2f} eps_m={R['em']:.2f}\n"
+        s = (f"{CASES[R['case']]} | seed {R['seed']} | steps T={len(PA)} (simultaneous arrival) | "
+             f"eps_s={R['es']:.2f} eps_m={R['em']:.2f}\n"
              f"A: {cell(sc['sA'])} -> {cell(sc['gA'])}    B: {cell(sc['sB'])} -> {cell(sc['gB'])}\n"
              f"Steps where robots are within 1 cell: {close}/{len(PA)}\n"
              f"{comparison_text}")
